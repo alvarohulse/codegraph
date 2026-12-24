@@ -1,0 +1,81 @@
+name: Fork Release
+
+on:
+  push:
+    branches:
+      - fork/release
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            targets: aarch64-apple-darwin
+          - runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build kernel prebuilds
+        shell: bash
+        run: |
+          for t in ${{ matrix.targets }}; do
+            bash scripts/build-kernel.sh --target "$t"
+          done
+          ls -R codegraph-kernel/prebuilds
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.runner }}
+          path: codegraph-kernel/prebuilds/
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: kernel
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Resolve version
+        id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Download kernel prebuilds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kernel-*
+          merge-multiple: true
+          path: release/kernel/
+      - name: Verify native kernel prebuilds exist
+        run: |
+          test -f release/kernel/darwin-arm64/codegraph-kernel.node
+          test -f release/kernel/linux-x64/codegraph-kernel.node
+          ls -lh release/kernel/*/codegraph-kernel.node
+      - name: Build platform bundles
+        run: |
+          for t in darwin-arm64 linux-x64; do
+            bash scripts/build-bundle.sh "$t"
+          done
+          ls -lh release
+      - name: Generate SHA256SUMS
+        run: |
+          ( cd release && sha256sum codegraph-*.tar.gz > SHA256SUMS )
+          cat release/SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          NOTES="Fork build of colbymchenry/codegraph including PR #3854 (resolver pool synthesis worker OOM isolation and pre-synthesis cache clearing)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/codegraph-*.tar.gz release/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" release/codegraph-*.tar.gz release/SHA256SUMS --target "${{ github.sha }}" --title "$TAG" --notes "$NOTES" --latest
+          fi
